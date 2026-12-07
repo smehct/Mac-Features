@@ -37,6 +37,10 @@ OnMessage(0x20, OnSetCursor)  ; WM_SETCURSOR
 SetTimer ThumbTick, 25
 A_IconTip := "Mac Features (Option+G = @, Cmd+Shift+4 = Screenshot)"
 WatchKeyboards()
+ApplyMacCursors()
+SetTimer(WatchCursorMonitor, 250)
+OnMessage(0x218, OnPowerEvent)  ; WM_POWERBROADCAST: reload cursors after sleep
+OnMessage(0x7E, (*) => SetTimer(ApplyMacCursors, -1500))  ; WM_DISPLAYCHANGE: lid open, monitors
 
 $#g::Send("^g")  ; find next, like Cmd+G on the Mac (Word/Excel: Go To)
 $#+g::Send("^+g")  ; find previous
@@ -183,6 +187,63 @@ OnRawInput(wParam, lParam, msg, hwnd) {
 }
 
 OnLaptopKeyboard() => LastKeyFromLaptop
+
+; PBT_APMRESUMESUSPEND / PBT_APMRESUMEAUTOMATIC: cursors set with SetSystemCursor can be lost
+; or stuck after the laptop wakes up, so load them again once the display is back.
+OnPowerEvent(wParam, *) {
+    if wParam = 7 || wParam = 0x12
+        SetTimer(ApplyMacCursors, -2000)
+}
+
+; There is only one system cursor, so its size follows the monitor under the mouse: the user
+; found 32 px a bit small on the 28" 4K monitors and barely visible on the laptop screen.
+CursorSizeFor(monitorWidth) => monitorWidth >= 2560 ? 40 : 48
+
+WatchCursorMonitor() {
+    static lastMon := 0
+    PerMonitorDpi()
+    pt := Buffer(8)
+    DllCall("GetCursorPos", "ptr", pt)
+    mon := DllCall("MonitorFromPoint", "int64", NumGet(pt, 0, "int64"), "uint", 2, "ptr")
+    if mon = lastMon
+        return
+    lastMon := mon
+    mi := Buffer(40, 0)  ; MONITORINFO
+    NumPut("uint", 40, mi)
+    DllCall("GetMonitorInfoW", "ptr", mon, "ptr", mi)
+    ApplyMacCursors(CursorSizeFor(NumGet(mi, 12, "int") - NumGet(mi, 4, "int")))
+}
+
+; Loads the Mac cursor set for this session, if it is installed. The registry entries alone
+; are not reliable: Windows does not always pick them up at sign-in. Without a size (startup,
+; resume, display change) it reloads at the last size.
+ApplyMacCursors(size := 0) {
+    static current := 40
+    if size {
+        if size = current
+            return
+        current := size
+    }
+    size := current
+    dir := "C:\Users\Public\Cursors\macOS\"
+    ids := Map(32512, "Pointer.cur", 32650, "Work.ani", 32514, "Busy.ani", 32515, "Cross.cur"
+        , 32513, "Text.cur", 32631, "Handwriting.cur", 32648, "Unavailiable.cur", 32645, "Vert.cur"
+        , 32644, "Horz.cur", 32642, "Dng1.cur", 32643, "Dng2.cur", 32646, "Move.cur"
+        , 32516, "Alternate.cur", 32649, "Link.cur", 32651, "Help.cur")
+    for id, name in ids {
+        if !FileExist(dir name)
+            continue
+        ; The files hold 22/32/43/64/86/171 px frames; LoadImage scales to the requested size
+        ; (IMAGE_CURSOR, LR_LOADFROMFILE). Animated .ani cursors stay on LoadCursorFromFile:
+        ; sized LoadImage may leave them blank.
+        h := InStr(name, ".ani") ? 0
+            : DllCall("LoadImageW", "ptr", 0, "wstr", dir name, "uint", 2, "int", size, "int", size, "uint", 0x10, "ptr")
+        if !h
+            h := DllCall("LoadCursorFromFileW", "wstr", dir name, "ptr")
+        if h
+            DllCall("SetSystemCursor", "ptr", h, "uint", id)  ; takes ownership of h
+    }
+}
 
 EmojiIfAlone(key) {
     if A_PriorKey = key
